@@ -3563,3 +3563,45 @@ TEST_F(TrajectoryControllerTest, stop_request_state_interface_missing)
 
   executor.cancel();
 }
+
+/**
+ * @brief With decelerate_on_cancel_from_last_commanded_state, the stop starts at the last
+ * command. The measured state stays at the initial position, like late feedback.
+ */
+TEST_F(TrajectoryControllerTest, stop_request_decelerates_from_last_commanded_state)
+{
+  rclcpp::executors::MultiThreadedExecutor executor;
+  constexpr double max_decel = 100.0;
+  std::vector<rclcpp::Parameter> params = {
+    rclcpp::Parameter("constraints.decelerate_on_cancel_state_interface.name", "stop_request/stop"),
+    rclcpp::Parameter("constraints.decelerate_on_cancel_from_last_commanded_state", true),
+    rclcpp::Parameter("constraints.joint1.max_deceleration_on_cancel", max_decel),
+    rclcpp::Parameter("constraints.joint2.max_deceleration_on_cancel", max_decel),
+    rclcpp::Parameter("constraints.joint3.max_deceleration_on_cancel", max_decel),
+    rclcpp::Parameter("constraints.decelerate_on_cancel", true)};
+  // separate_cmd_and_state_values=true: the measured state does not follow the command.
+  SetUpAndActivateTrajectoryController(executor, params, true);
+
+  const builtin_interfaces::msg::Duration time_from_start{rclcpp::Duration::from_seconds(0.5)};
+  const std::vector<std::vector<double>> points{
+    {INITIAL_POS_JOINTS[0] + 1.0, INITIAL_POS_JOINTS[1] + 1.0, INITIAL_POS_JOINTS[2] + 1.0}};
+  publish(time_from_start, points, rclcpp::Time(0, 0, RCL_STEADY_TIME));
+  traj_controller_->wait_for_trajectory(executor);
+  updateController(rclcpp::Duration::from_seconds(0.2));
+  const std::vector<double> last_command = commanded_positions();
+  ASSERT_GT(last_command[0], INITIAL_POS_JOINTS[0] + 0.1);
+
+  std::ignore = stop_request_if_->set_value(1.0);
+  updateController(rclcpp::Duration::from_seconds(0.1));
+
+  // The ramp moves forward from the last command by at most v^2 / (2 * a) = 0.02 (v = 2 rad/s).
+  // A stop from the measured state jumps back to INITIAL_POS_JOINTS.
+  const std::vector<double> hold = commanded_positions();
+  for (size_t i = 0; i < joint_names_.size(); ++i)
+  {
+    EXPECT_GE(hold[i], last_command[i] - COMMON_THRESHOLD);
+    EXPECT_LE(hold[i], last_command[i] + 0.05);
+  }
+
+  executor.cancel();
+}

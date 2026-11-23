@@ -82,6 +82,27 @@ Enable the feature by setting ``constraints.decelerate_on_cancel`` to ``true`` a
 
    Choose ``max_deceleration_on_cancel`` values that are within the physical limits of your hardware. Values that are too high may still cause faults, while values that are too low will result in longer stopping distances.
 
+Start from the last command
+---------------------------
+
+By default, the stop starts from the measured state.
+If the measured state lags the command, the first point of the stop moves the command back by the lag distance in one control cycle.
+This can cause a drive fault.
+
+Set ``constraints.decelerate_on_cancel_from_last_commanded_state`` to ``true`` to start the stop from the last commanded position and velocity.
+The default is ``false``.
+
+.. code-block:: yaml
+
+   constraints:
+     decelerate_on_cancel: true
+     decelerate_on_cancel_from_last_commanded_state: true
+
+* This parameter applies to a cancel and to a stop request from a state interface.
+* Other stops always start from the measured state: tolerance violation, goal timeout, and command timeout.
+* The controller multiplies the commanded velocity by the speed scaling factor.
+* If the last command has no finite position or velocity, the controller uses the measured state.
+
 Stop request from a state interface
 -----------------------------------
 

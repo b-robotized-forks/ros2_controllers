@@ -255,13 +255,23 @@ protected:
   void preempt_active_goal();
 
   /** @brief set the current position with zero velocity and acceleration as new command
+   * @param from_last_command Start from the last command, not from the measured state.
    */
-  std::shared_ptr<trajectory_msgs::msg::JointTrajectory> set_hold_position();
+  std::shared_ptr<trajectory_msgs::msg::JointTrajectory> set_hold_position(
+    bool from_last_command = false);
 
   /** @brief decelerate at constant rate to a holding position with
    * zero velocity and acceleration as new command
+   * @param from_last_command Start from the last command, not from the measured state.
    */
-  std::shared_ptr<trajectory_msgs::msg::JointTrajectory> decelerate_to_hold_position();
+  std::shared_ptr<trajectory_msgs::msg::JointTrajectory> decelerate_to_hold_position(
+    bool from_last_command = false);
+
+  /** @brief Get the state that a stop starts from.
+   * This is the last command if requested and valid. Else it is the measured state.
+   */
+  const trajectory_msgs::msg::JointTrajectoryPoint & stop_start_state(
+    bool from_last_command, bool needs_velocities) const;
 
   /** @brief set last trajectory point to be repeated at success
    *

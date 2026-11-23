@@ -248,6 +248,16 @@ joint_trajectory_controller:
         Requires velocity state interface from all joints in the controller.",
       read_only: true,
     }
+    decelerate_on_cancel_from_last_commanded_state: {
+      type: bool,
+      default_value: false,
+      description: "If true, the stop on a cancel or on a stop request starts from the last
+        commanded position and velocity, not from the measured state. Use this when the measured
+        state lags the command. Other stops (tolerance violation, goal timeout, command timeout)
+        always start from the measured state. If the last command has no finite position or
+        velocity, the controller uses the measured state.",
+      read_only: true,
+    }
     decelerate_on_cancel_state_interface:
       name: {
         type: string,

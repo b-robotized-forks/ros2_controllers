@@ -41,7 +41,9 @@ When a trajectory is canceled or preempted and ``decelerate_on_cancel`` is enabl
 3. Generates a trajectory with intermediate waypoints that linearly ramp velocity to zero over the computed stopping time.
 4. Appends a final hold-position point at the computed stop position.
 
-Each joint decelerates independently based on its own ``max_deceleration_on_cancel`` value, but the trajectory is synchronized so all joints finish at the same time (the slowest joint's stop time).
+By default, each joint decelerates with its own ``max_deceleration_on_cancel`` value and stops at its own stop time.
+The stop trajectory ends at the stop time of the slowest joint.
+To stop all joints at the same time, see :ref:`joint_trajectory_controller_synchronized_stop`.
 
 Requirements
 ------------
@@ -102,6 +104,25 @@ The default is ``false``.
 * Other stops always start from the measured state: tolerance violation, goal timeout, and command timeout.
 * The controller multiplies the commanded velocity by the speed scaling factor.
 * If the last command has no finite position or velocity, the controller uses the measured state.
+
+.. _joint_trajectory_controller_synchronized_stop:
+
+Synchronized stop
+-----------------
+
+Set ``constraints.on_decelerate_synchronized_stop`` to ``true`` to stop all joints at the same time.
+The default is ``false``.
+
+.. code-block:: yaml
+
+   constraints:
+     decelerate_on_cancel: true
+     on_decelerate_synchronized_stop: true
+
+* The controller calculates :math:`t_{stop}` for each joint as above and uses the longest one, :math:`T`.
+* Each joint decelerates with :math:`a = |v| / T`. This value is not more than its ``max_deceleration_on_cancel``.
+* The total stop time does not change. The other joints decelerate less, which decreases the joint torques during the stop.
+* If the joint velocities are proportional to each other, for example in a synchronized point-to-point motion, the joints stay on the same path during the stop.
 
 Stop request from a state interface
 -----------------------------------

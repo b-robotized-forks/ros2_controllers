@@ -2000,6 +2000,16 @@ JointTrajectoryController::decelerate_to_hold_position(bool from_last_command)
       stop_time_[i]);
   }
 
+  // All joints stop at the stop time of the slowest joint, with less deceleration
+  if (params_.constraints.on_decelerate_synchronized_stop && max_t_stop > 0.0)
+  {
+    for (size_t i = 0; i < num_cmd_joints_; ++i)
+    {
+      stop_time_[i] = max_t_stop;
+      hold_position_[i] = p0[i] + 0.5 * v0(i) * max_t_stop;
+    }
+  }
+
   // Verify the stop_trajectory_ has enough space to stop the robot from it's current state
   const size_t num_points =
     static_cast<size_t>(std::ceil(max_t_stop / update_period_.seconds())) + 1;
@@ -2029,16 +2039,19 @@ JointTrajectoryController::decelerate_to_hold_position(bool from_last_command)
       // if the joint still needs more time to stop and had an initial non-zero velocity
       if (t < stop_time_[i] && std::abs(v0(i)) > std::numeric_limits<float>::epsilon())
       {
-        // Constant deceleration
+        // Constant deceleration. A synchronized stop uses the deceleration for stop_time_[i].
+        const double a = params_.constraints.on_decelerate_synchronized_stop
+                           ? std::abs(v0(i)) / stop_time_[i]
+                           : max_decel_[i];
         // v(t) = v0 - stop_direction_ * a * t
-        double v = v0(i) - stop_direction_[i] * max_decel_[i] * t;
+        double v = v0(i) - stop_direction_[i] * a * t;
         // Guard against numerical crossing
         if ((v * stop_direction_[i]) < 0.0) v = 0.0;
         // p(t) = p0 + v0 * t - 0.5 * stop_direction_ * a * t^2
-        const double p = p0[i] + v0(i) * t - 0.5 * stop_direction_[i] * max_decel_[i] * t * t;
+        const double p = p0[i] + v0(i) * t - 0.5 * stop_direction_[i] * a * t * t;
         pt.positions[i] = p;
         pt.velocities[i] = v;
-        pt.accelerations[i] = -stop_direction_[i] * max_decel_[i];
+        pt.accelerations[i] = -stop_direction_[i] * a;
       }
       else
       {

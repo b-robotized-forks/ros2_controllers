@@ -258,6 +258,15 @@ joint_trajectory_controller:
         velocity, the controller uses the measured state.",
       read_only: true,
     }
+    on_decelerate_synchronized_stop: {
+      type: bool,
+      default_value: false,
+      description: "If true, all joints stop at the same time when the controller decelerates to a
+        stop. The joint with the longest stop time uses its max_deceleration_on_cancel. The other
+        joints use a lower deceleration. If false, each joint uses its max_deceleration_on_cancel
+        and stops at its own time.",
+      read_only: true,
+    }
     decelerate_on_cancel_state_interface:
       name: {
         type: string,

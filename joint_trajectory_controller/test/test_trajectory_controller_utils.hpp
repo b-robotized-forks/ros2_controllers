@@ -450,6 +450,10 @@ public:
     gpio_state_interfaces.emplace_back(gpio_state_if);
     loaned_state_ifs.emplace_back(gpio_state_interfaces.back(), nullptr);
 
+    stop_request_if_ = std::make_shared<hardware_interface::StateInterface>("stop_request", "stop");
+    std::ignore = stop_request_if_->set_value(0.0);
+    loaned_state_ifs.emplace_back(stop_request_if_, nullptr);
+
     auto gpio_cmd_if = std::make_shared<hardware_interface::CommandInterface>(
       "speed_scaling", "target_speed_fraction_cmd");
     std::ignore = gpio_cmd_if->set_value(target_speed_scaling_factor_);
@@ -722,6 +726,16 @@ public:
     return state_msg_;
   }
 
+  std::vector<double> commanded_positions() const
+  {
+    std::vector<double> positions;
+    for (const auto & cmd_if : pos_cmd_interfaces_)
+    {
+      positions.push_back(cmd_if->get_optional().value());
+    }
+    return positions;
+  }
+
   void expectCommandPoint(
     std::vector<double> position, std::vector<double> velocity = {0.0, 0.0, 0.0},
     std::vector<double> effort = {0.0, 0.0, 0.0}, bool expect_trivial_traj = true)
@@ -904,6 +918,8 @@ public:
   std::vector<hardware_interface::StateInterface::SharedPtr> acc_state_interfaces_;
   std::vector<hardware_interface::StateInterface::SharedPtr> gpio_state_interfaces;
   bool separate_cmd_and_state_values_ = false;
+  // not in gpio_state_interfaces: it has no paired command interface
+  hardware_interface::StateInterface::SharedPtr stop_request_if_;
 };
 
 // From the tutorial: https://www.sandordargo.com/blog/2019/04/24/parameterized-testing-with-gtest

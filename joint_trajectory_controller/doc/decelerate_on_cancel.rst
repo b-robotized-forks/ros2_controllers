@@ -41,7 +41,9 @@ When a trajectory is canceled or preempted and ``decelerate_on_cancel`` is enabl
 3. Generates a trajectory with intermediate waypoints that linearly ramp velocity to zero over the computed stopping time.
 4. Appends a final hold-position point at the computed stop position.
 
-Each joint decelerates independently based on its own ``max_deceleration_on_cancel`` value, but the trajectory is synchronized so all joints finish at the same time (the slowest joint's stop time).
+By default, each joint decelerates with its own ``max_deceleration_on_cancel`` value and stops at its own stop time.
+The stop trajectory ends at the stop time of the slowest joint.
+To stop all joints at the same time, see :ref:`joint_trajectory_controller_synchronized_stop`.
 
 Requirements
 ------------
@@ -81,3 +83,90 @@ Enable the feature by setting ``constraints.decelerate_on_cancel`` to ``true`` a
 .. note::
 
    Choose ``max_deceleration_on_cancel`` values that are within the physical limits of your hardware. Values that are too high may still cause faults, while values that are too low will result in longer stopping distances.
+
+Start from the last command
+---------------------------
+
+By default, the stop starts from the measured state.
+If the measured state lags the command, the first point of the stop moves the command back by the lag distance in one control cycle.
+This can cause a drive fault.
+
+Set ``constraints.decelerate_on_cancel_from_last_commanded_state`` to ``true`` to start the stop from the last commanded position and velocity.
+The default is ``false``.
+
+.. code-block:: yaml
+
+   constraints:
+     decelerate_on_cancel: true
+     decelerate_on_cancel_from_last_commanded_state: true
+
+* This parameter applies to a cancel and to a stop request from a state interface.
+* Other stops always start from the measured state: tolerance violation, goal timeout, and command timeout.
+* The controller multiplies the commanded velocity by the speed scaling factor.
+* If the last command has no finite position or velocity, the controller uses the measured state.
+
+.. _joint_trajectory_controller_synchronized_stop:
+
+Synchronized stop
+-----------------
+
+Set ``constraints.on_decelerate_synchronized_stop`` to ``true`` to stop all joints at the same time.
+The default is ``false``.
+
+.. code-block:: yaml
+
+   constraints:
+     decelerate_on_cancel: true
+     on_decelerate_synchronized_stop: true
+
+* The controller calculates :math:`t_{stop}` for each joint as above and uses the longest one, :math:`T`.
+* Each joint decelerates with :math:`a = |v| / T`. This value is not more than its ``max_deceleration_on_cancel``.
+* The total stop time does not change. The other joints decelerate less, which decreases the joint torques during the stop.
+* If the joint velocities are proportional to each other, for example in a synchronized point-to-point motion, the joints stay on the same path during the stop.
+
+Stop request from a state interface
+-----------------------------------
+
+A state interface from the hardware can also stop the trajectory, for example a stop button or a safety signal.
+The action cancel and the state interface work independently. Each of them stops the trajectory.
+
+When the state interface shows the stop value, the controller:
+
+1. Aborts the active action goal. The client receives ``ABORTED`` with the error code ``INVALID_GOAL`` and the error string ``Aborted due to stop request from state interface``.
+2. Stops the trajectory with the same behavior as a cancel. If ``decelerate_on_cancel`` is enabled and valid, the joints decelerate to a stop. If not, the controller holds the current position.
+3. Rejects new action goals and ignores new trajectories on the ``~/joint_trajectory`` topic, with a warning, while the stop value stays on the interface.
+
+When the interface no longer shows the stop value, the controller accepts new goals and trajectories again.
+The stop request does not latch.
+
+The controller reads the interface value in each update cycle and rounds it to the nearest integer.
+It then compares the result with the configured ``value``.
+
+Configure the feature under ``constraints.decelerate_on_cancel_state_interface``:
+
+.. code-block:: yaml
+
+   controller_name:
+     ros__parameters:
+       constraints:
+         decelerate_on_cancel: true
+         decelerate_on_cancel_state_interface:
+           name: "safety/stop_request"
+           value: 1
+         joint_1:
+           max_deceleration_on_cancel: 10.0
+
+* ``name``: The fully qualified name of the state interface. The default is empty, which disables the feature.
+* ``value``: The interface value that requests the stop. The permitted values are ``0`` and ``1``. The default is ``1``. Use ``0`` for a signal that is active low.
+
+On activation, the controller logs if it found the interface.
+If the controller does not find the interface, it logs a warning, and only the action cancel can stop the trajectory.
+
+.. note::
+
+   The controller claims the interface. The controller manager does not activate a controller if a claimed state interface is not available.
+   Thus, set ``name`` only if the hardware exports this interface.
+
+.. note::
+
+   Both ``name`` and ``value`` are read-only parameters. They can only be set at controller configuration time.

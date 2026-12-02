@@ -14,7 +14,9 @@
 
 #include "joint_trajectory_controller/joint_trajectory_controller.hpp"
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <functional>
 #include <memory>
 #include <numeric>
@@ -233,6 +235,10 @@ JointTrajectoryController::state_interface_configuration() const
   {
     conf.names.push_back(params_.speed_scaling.state_interface);
   }
+  if (!params_.constraints.decelerate_on_cancel_state_interface.name.empty())
+  {
+    conf.names.push_back(params_.constraints.decelerate_on_cancel_state_interface.name);
+  }
   return conf;
 }
 
@@ -267,6 +273,42 @@ controller_interface::return_type JointTrajectoryController::update(
     }
   }
 
+  // current state update
+  state_current_.time_from_start.sec = 0;
+  state_current_.time_from_start.nanosec = 0;
+  read_state_from_state_interfaces(state_current_);
+
+  // stop request from the hardware: abort the goal and stop like on cancel
+  if (stop_request_state_interface_.has_value())
+  {
+    const auto stop_request = stop_request_state_interface_->get().get_optional();
+    rt_stop_requested_ =
+      stop_request.has_value() &&
+      std::round(stop_request.value()) ==
+        static_cast<double>(params_.constraints.decelerate_on_cancel_state_interface.value);
+    const auto goal = *rt_active_goal_.readFromRT();
+    // A goal can be active while holding if it was accepted during a stop
+    if (rt_stop_requested_ && (!rt_is_holding_ || goal))
+    {
+      RCLCPP_WARN(logger, "Stop requested by state interface");
+      if (goal)
+      {
+        auto result = std::make_shared<FollowJTrajAction::Result>();
+        result->set__error_code(FollowJTrajAction::Result::INVALID_GOAL);
+        result->set__error_string("Aborted due to stop request from state interface");
+        goal->setAborted(result);
+        rt_active_goal_.writeFromNonRT(RealtimeGoalHandlePtr());
+      }
+      rt_has_pending_goal_ = false;
+      new_trajectory_msg_.reset();
+      new_trajectory_msg_.initRT(
+        should_decelerate_on_cancel_
+          ? decelerate_to_hold_position(
+              params_.constraints.decelerate_on_cancel_from_last_commanded_state)
+          : set_hold_position(params_.constraints.decelerate_on_cancel_from_last_commanded_state));
+    }
+  }
+
   // don't update goal after we sampled the trajectory to avoid any racecondition
   const auto active_goal = *rt_active_goal_.readFromRT();
 
@@ -282,11 +324,6 @@ controller_interface::return_type JointTrajectoryController::update(
     // TODO(denis): Add here integration of position and velocity
     current_trajectory_->update(*new_external_msg);
   }
-
-  // current state update
-  state_current_.time_from_start.sec = 0;
-  state_current_.time_from_start.nanosec = 0;
-  read_state_from_state_interfaces(state_current_);
 
   // currently carrying out a trajectory
   if (has_active_trajectory())
@@ -1201,6 +1238,30 @@ controller_interface::CallbackReturn JointTrajectoryController::on_activate(
       return CallbackReturn::ERROR;
     }
   }
+  stop_request_state_interface_.reset();
+  rt_stop_requested_ = false;
+  const auto & stop_interface_name = params_.constraints.decelerate_on_cancel_state_interface.name;
+  if (!stop_interface_name.empty())
+  {
+    auto it = std::find_if(
+      state_interfaces_.begin(), state_interfaces_.end(),
+      [&](auto & interface) { return (interface.get_name() == stop_interface_name); });
+    if (it != state_interfaces_.end())
+    {
+      stop_request_state_interface_ = *it;
+      RCLCPP_INFO(
+        logger, "Stop request state interface '%s' found. It can stop the trajectory.",
+        stop_interface_name.c_str());
+    }
+    else
+    {
+      RCLCPP_WARN(
+        logger,
+        "Stop request state interface '%s' not found. Only the action cancel can stop the "
+        "trajectory.",
+        stop_interface_name.c_str());
+    }
+  }
 
   // Clear the ordered interfaces: they may hold references to loans already released, e.g.
   // when on_deactivate returned early or a previous activation failed. Capacity is kept.
@@ -1449,6 +1510,11 @@ void JointTrajectoryController::topic_callback(
   {
     return;
   }
+  if (rt_stop_requested_)
+  {
+    RCLCPP_WARN(get_node()->get_logger(), "Ignored new trajectory. A stop request is active.");
+    return;
+  }
   // http://wiki.ros.org/joint_trajectory_controller/UnderstandingTrajectoryReplacement
   // always replace old msg with new one for now
   if (subscriber_is_active_)
@@ -1473,6 +1539,12 @@ rclcpp_action::GoalResponse JointTrajectoryController::goal_received_callback(
 
   if (!validate_trajectory_msg(goal->trajectory))
   {
+    return rclcpp_action::GoalResponse::REJECT;
+  }
+
+  if (rt_stop_requested_)
+  {
+    RCLCPP_WARN(get_node()->get_logger(), "Rejected new action goal. A stop request is active.");
     return rclcpp_action::GoalResponse::REJECT;
   }
 
@@ -1501,12 +1573,14 @@ rclcpp_action::CancelResponse JointTrajectoryController::goal_cancelled_callback
     if (should_decelerate_on_cancel_)
     {
       // calculate stopping position based on max deceleration
-      add_new_trajectory_msg(decelerate_to_hold_position());
+      add_new_trajectory_msg(decelerate_to_hold_position(
+        params_.constraints.decelerate_on_cancel_from_last_commanded_state));
     }
     else
     {
       // hold current position
-      add_new_trajectory_msg(set_hold_position());
+      add_new_trajectory_msg(
+        set_hold_position(params_.constraints.decelerate_on_cancel_from_last_commanded_state));
     }
   }
   return rclcpp_action::CancelResponse::ACCEPT;
@@ -1884,11 +1958,12 @@ void JointTrajectoryController::preempt_active_goal()
   }
 }
 
-std::shared_ptr<trajectory_msgs::msg::JointTrajectory>
-JointTrajectoryController::set_hold_position()
+std::shared_ptr<trajectory_msgs::msg::JointTrajectory> JointTrajectoryController::set_hold_position(
+  bool from_last_command)
 {
   // Command to stay at current position
-  hold_position_msg_ptr_->points[0].positions = state_current_.positions;
+  hold_position_msg_ptr_->points[0].positions =
+    stop_start_state(from_last_command, false).positions;
 
   // set flag, otherwise tolerances will be checked with holding position too
   rt_is_holding_ = true;
@@ -1897,29 +1972,42 @@ JointTrajectoryController::set_hold_position()
 }
 
 std::shared_ptr<trajectory_msgs::msg::JointTrajectory>
-JointTrajectoryController::decelerate_to_hold_position()
+JointTrajectoryController::decelerate_to_hold_position(bool from_last_command)
 {
   double max_t_stop = 0.0;
-  const auto & p0 = state_current_.positions;
-  const auto & v0 = state_current_.velocities;
+  const auto & start = stop_start_state(from_last_command, true);
+  const auto & p0 = start.positions;
+  // The commanded velocity is in trajectory time. Speed scaling gives the joint velocity.
+  const double v0_scale = (&start == &last_commanded_state_) ? scaling_factor_.load() : 1.0;
+  const auto v0 = [&](size_t i) { return v0_scale * start.velocities[i]; };
   for (size_t i = 0; i < num_cmd_joints_; ++i)
   {
-    stop_direction_[i] = (v0[i] >= 0.0) ? 1.0 : -1.0;
+    stop_direction_[i] = (v0(i) >= 0.0) ? 1.0 : -1.0;
 
     // Time to stop (constant decel)
-    stop_time_[i] = std::abs(v0[i]) / max_decel_[i];
+    stop_time_[i] = std::abs(v0(i)) / max_decel_[i];
     max_t_stop = std::max(max_t_stop, stop_time_[i]);
 
     // Analytical stop distance and hold position
-    const double stop_distance = (v0[i] * v0[i]) / (2.0 * max_decel_[i]);
+    const double stop_distance = (v0(i) * v0(i)) / (2.0 * max_decel_[i]);
     hold_position_[i] = p0[i] + stop_direction_[i] * stop_distance;
 
     RCLCPP_DEBUG(
       get_node()->get_logger(),
       "Joint [%s] decel [%.3f], stop dist [%.4f], initial vel [%.4f], initial pos [%.4f], hold pos "
       "[%.4f], time to stop [%.4f]",
-      params_.joints[i].c_str(), max_decel_[i], stop_distance, v0[i], p0[i], hold_position_[i],
+      params_.joints[i].c_str(), max_decel_[i], stop_distance, v0(i), p0[i], hold_position_[i],
       stop_time_[i]);
+  }
+
+  // All joints stop at the stop time of the slowest joint, with less deceleration
+  if (params_.constraints.on_decelerate_synchronized_stop && max_t_stop > 0.0)
+  {
+    for (size_t i = 0; i < num_cmd_joints_; ++i)
+    {
+      stop_time_[i] = max_t_stop;
+      hold_position_[i] = p0[i] + 0.5 * v0(i) * max_t_stop;
+    }
   }
 
   // Verify the stop_trajectory_ has enough space to stop the robot from it's current state
@@ -1949,18 +2037,21 @@ JointTrajectoryController::decelerate_to_hold_position()
     for (size_t i = 0; i < num_cmd_joints_; ++i)
     {
       // if the joint still needs more time to stop and had an initial non-zero velocity
-      if (t < stop_time_[i] && std::abs(v0[i]) > std::numeric_limits<float>::epsilon())
+      if (t < stop_time_[i] && std::abs(v0(i)) > std::numeric_limits<float>::epsilon())
       {
-        // Constant deceleration
+        // Constant deceleration. A synchronized stop uses the deceleration for stop_time_[i].
+        const double a = params_.constraints.on_decelerate_synchronized_stop
+                           ? std::abs(v0(i)) / stop_time_[i]
+                           : max_decel_[i];
         // v(t) = v0 - stop_direction_ * a * t
-        double v = v0[i] - stop_direction_[i] * max_decel_[i] * t;
+        double v = v0(i) - stop_direction_[i] * a * t;
         // Guard against numerical crossing
         if ((v * stop_direction_[i]) < 0.0) v = 0.0;
         // p(t) = p0 + v0 * t - 0.5 * stop_direction_ * a * t^2
-        const double p = p0[i] + v0[i] * t - 0.5 * stop_direction_[i] * max_decel_[i] * t * t;
+        const double p = p0[i] + v0(i) * t - 0.5 * stop_direction_[i] * a * t * t;
         pt.positions[i] = p;
         pt.velocities[i] = v;
-        pt.accelerations[i] = -stop_direction_[i] * max_decel_[i];
+        pt.accelerations[i] = -stop_direction_[i] * a;
       }
       else
       {
@@ -1982,6 +2073,26 @@ JointTrajectoryController::decelerate_to_hold_position()
   rt_is_holding_ = true;
 
   return stop_trajectory_;
+}
+
+const trajectory_msgs::msg::JointTrajectoryPoint & JointTrajectoryController::stop_start_state(
+  bool from_last_command, bool needs_velocities) const
+{
+  // The last command is NaN before the first command. It can also have no velocities.
+  const auto finite = [this](const std::vector<double> & values)
+  {
+    return values.size() >= dof_ &&
+           std::all_of(
+             values.begin(), values.begin() + static_cast<std::ptrdiff_t>(dof_),
+             [](double value) { return std::isfinite(value); });
+  };
+  if (
+    from_last_command && finite(last_commanded_state_.positions) &&
+    (!needs_velocities || finite(last_commanded_state_.velocities)))
+  {
+    return last_commanded_state_;
+  }
+  return state_current_;
 }
 
 std::shared_ptr<trajectory_msgs::msg::JointTrajectory>

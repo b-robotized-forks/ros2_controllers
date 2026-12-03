@@ -22,6 +22,15 @@ joint_trajectory_controller:
       unique<>: null,
     }
   }
+  command_time_interfaces: {
+    type: string_array,
+    default_value: [],
+    description: "Full names of the ``reference_time`` interfaces of the following controllers in a controller chain, e.g. ``robot_1_controller/reference_time``. With each command, the controller writes the time in seconds at which the commanded state is reached. The following controllers then interpolate the commands on their own clock.",
+    read_only: true,
+    validation: {
+      unique<>: null,
+    }
+  }
   command_interfaces: {
     type: string_array,
     default_value: [],

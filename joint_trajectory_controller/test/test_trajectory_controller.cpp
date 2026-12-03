@@ -3489,7 +3489,7 @@ public:
     SetUpTrajectoryController(executor);
     ASSERT_TRUE(configure_succeeds(traj_controller_));
     const auto references = traj_controller_->export_reference_interfaces();
-    ASSERT_EQ(references.size(), types.size() * joint_names_.size());
+    ASSERT_EQ(references.size(), types.size() * joint_names_.size() + 1);
     for (size_t type = 0; type < types.size(); ++type)
     {
       for (size_t i = 0; i < joint_names_.size(); ++i)
@@ -3500,7 +3500,31 @@ public:
         EXPECT_TRUE(std::isnan(reference->get_optional().value()));
       }
     }
+    EXPECT_EQ(references.back()->get_name(), controller_name_ + "/reference_time");
+    EXPECT_TRUE(std::isnan(references.back()->get_optional().value()));
     EXPECT_TRUE(traj_controller_->is_chainable());
+  }
+
+  /// Write one sample with time as the preceding controller does.
+  void SetSample(
+    const std::vector<hardware_interface::CommandInterface::SharedPtr> & references,
+    double reference_time, const std::vector<double> & positions,
+    const std::vector<double> & velocities = {})
+  {
+    ASSERT_TRUE(references.back()->set_value(std::numeric_limits<double>::quiet_NaN()));
+    SetReferences(references, 0, positions);
+    if (!velocities.empty())
+    {
+      SetReferences(references, 1, velocities);
+    }
+    ASSERT_TRUE(references.back()->set_value(reference_time));
+  }
+
+  void UpdateAt(double seconds)
+  {
+    traj_controller_->update(
+      rclcpp::Time(static_cast<int64_t>(std::llround(seconds * 1e9)), RCL_STEADY_TIME),
+      rclcpp::Duration::from_seconds(0.001));
   }
 };
 
@@ -3723,4 +3747,133 @@ TEST_F(TrajectoryControllerChainedTest, pid_adapter_adds_effort_reference_as_fee
   {
     EXPECT_NEAR(0.5 + static_cast<double>(i), eff_cmd_interfaces_[i]->get_optional().value(), 1e-6);
   }
+}
+
+TEST_F(TrajectoryControllerChainedTest, interpolates_position_samples_with_reference_time)
+{
+  rclcpp::executors::SingleThreadedExecutor executor;
+  const auto references = SetUpChainedController(executor);
+
+  // One sample: the controller uses it as it is.
+  SetSample(references, 1.0, {1.0, 2.0, 3.0});
+  UpdateAt(0.999);
+  EXPECT_NEAR(1.0, pos_cmd_interfaces_[0]->get_optional().value(), EPS);
+
+  // Two samples without velocity: linear interpolation on the own clock.
+  SetSample(references, 1.002, {1.2, 2.2, 3.2});
+  UpdateAt(1.0005);
+  EXPECT_NEAR(1.05, pos_cmd_interfaces_[0]->get_optional().value(), EPS);
+  EXPECT_NEAR(3.05, pos_cmd_interfaces_[2]->get_optional().value(), EPS);
+  UpdateAt(1.0015);
+  EXPECT_NEAR(1.15, pos_cmd_interfaces_[0]->get_optional().value(), EPS);
+
+  // After the newest sample without velocity: hold its position.
+  UpdateAt(1.003);
+  EXPECT_NEAR(1.2, pos_cmd_interfaces_[0]->get_optional().value(), EPS);
+}
+
+TEST_F(TrajectoryControllerChainedTest, extrapolates_one_period_after_newest_sample)
+{
+  command_interface_types_ = {"position", "velocity"};
+  state_interface_types_ = {"position", "velocity"};
+  rclcpp::executors::SingleThreadedExecutor executor;
+  const auto references = SetUpChainedController(executor);
+
+  SetSample(references, 1.0, {1.0, 2.0, 3.0}, {1.0, 1.0, 1.0});
+  UpdateAt(1.0);
+  SetSample(references, 1.002, {1.002, 2.002, 3.002}, {1.0, 1.0, 1.0});
+
+  // Constant velocity: the cubic spline is exact between the samples.
+  UpdateAt(1.001);
+  EXPECT_NEAR(1.001, pos_cmd_interfaces_[0]->get_optional().value(), EPS);
+  EXPECT_NEAR(1.0, vel_cmd_interfaces_[0]->get_optional().value(), EPS);
+
+  // The preceding controller is late: extrapolate with the velocity.
+  UpdateAt(1.003);
+  EXPECT_NEAR(1.003, pos_cmd_interfaces_[0]->get_optional().value(), EPS);
+  EXPECT_NEAR(1.0, vel_cmd_interfaces_[0]->get_optional().value(), EPS);
+
+  // More than one period late: hold the position, velocity zero.
+  UpdateAt(1.010);
+  EXPECT_NEAR(1.004, pos_cmd_interfaces_[0]->get_optional().value(), EPS);
+  EXPECT_NEAR(0.0, vel_cmd_interfaces_[0]->get_optional().value(), EPS);
+}
+
+TEST_F(TrajectoryControllerChainedTest, ignores_sample_while_preceding_controller_writes)
+{
+  rclcpp::executors::SingleThreadedExecutor executor;
+  const auto references = SetUpChainedController(executor);
+
+  SetSample(references, 1.0, {1.0, 2.0, 3.0});
+  UpdateAt(1.0);
+  SetSample(references, 1.002, {1.2, 2.2, 3.2});
+  UpdateAt(1.001);
+  EXPECT_NEAR(1.1, pos_cmd_interfaces_[0]->get_optional().value(), EPS);
+
+  // The preceding controller set the time to NaN and wrote only some joints.
+  ASSERT_TRUE(references.back()->set_value(std::numeric_limits<double>::quiet_NaN()));
+  SetReferences(references, 0, {9.0, 9.0, 9.0});
+  UpdateAt(1.0015);
+  EXPECT_NEAR(1.15, pos_cmd_interfaces_[0]->get_optional().value(), EPS);
+
+  // A locked reference: the sample is not complete.
+  ASSERT_TRUE(references.back()->set_value(1.004));
+  {
+    std::unique_lock<std::shared_mutex> lock(references[1]->get_mutex());
+    UpdateAt(1.0018);
+  }
+  EXPECT_NEAR(1.18, pos_cmd_interfaces_[0]->get_optional().value(), EPS);
+
+  // The next cycle reads the complete sample.
+  UpdateAt(1.003);
+  EXPECT_NEAR(5.1, pos_cmd_interfaces_[0]->get_optional().value(), EPS);
+}
+
+TEST_F(TrajectoryControllerChainedTest, drops_samples_when_reference_time_goes_back)
+{
+  rclcpp::executors::SingleThreadedExecutor executor;
+  const auto references = SetUpChainedController(executor);
+
+  SetSample(references, 1.0, {1.0, 2.0, 3.0});
+  UpdateAt(1.0);
+  SetSample(references, 1.002, {1.2, 2.2, 3.2});
+  UpdateAt(1.001);
+
+  // The preceding controller restarted with an earlier time: use only the new sample.
+  SetSample(references, 0.5, {4.0, 5.0, 6.0});
+  UpdateAt(1.0015);
+  EXPECT_NEAR(4.0, pos_cmd_interfaces_[0]->get_optional().value(), EPS);
+}
+
+TEST_F(TrajectoryControllerTest, writes_reference_time_of_next_command)
+{
+  time_command_interface_names_ = {"follower/reference_time"};
+  rclcpp::executors::SingleThreadedExecutor executor;
+  SetUpTrajectoryController(
+    executor, {rclcpp::Parameter(
+                "command_time_interfaces", std::vector<std::string>{"follower/reference_time"})});
+  ASSERT_TRUE(configure_succeeds(traj_controller_));
+  const auto names = traj_controller_->command_interface_configuration().names;
+  EXPECT_NE(std::find(names.begin(), names.end(), "follower/reference_time"), names.end());
+  AssignInterfaces();
+  ASSERT_TRUE(activate_succeeds(traj_controller_));
+
+  // The controller holds the position after activation and writes the commands each cycle.
+  traj_controller_->update(rclcpp::Time(2, 0, RCL_STEADY_TIME), rclcpp::Duration(0, 10000000));
+  // update_rate is 100 Hz: the command is the state of the next cycle.
+  EXPECT_NEAR(2.01, time_cmd_interfaces_[0]->get_optional().value(), 1e-9);
+}
+
+TEST_F(TrajectoryControllerTest, activation_fails_without_time_command_interface)
+{
+  rclcpp::executors::SingleThreadedExecutor executor;
+  SetUpTrajectoryController(
+    executor, {rclcpp::Parameter(
+                "command_time_interfaces", std::vector<std::string>{"follower/reference_time"})});
+  ASSERT_TRUE(configure_succeeds(traj_controller_));
+  AssignInterfaces();
+  // On the error, the controller goes back to unconfigured.
+  EXPECT_EQ(
+    traj_controller_->get_node()->activate().id(),
+    lifecycle_msgs::msg::State::PRIMARY_STATE_UNCONFIGURED);
 }

@@ -15,6 +15,7 @@
 #ifndef TEST_TRAJECTORY_CONTROLLER_UTILS_HPP_
 #define TEST_TRAJECTORY_CONTROLLER_UTILS_HPP_
 
+#include <limits>
 #include <memory>
 #include <string>
 #include <tuple>
@@ -455,6 +456,18 @@ public:
     std::ignore = gpio_cmd_if->set_value(target_speed_scaling_factor_);
     gpio_command_interfaces_.emplace_back(gpio_cmd_if);
     loaned_command_ifs.emplace_back(gpio_command_interfaces_.back(), nullptr);
+
+    // Time interfaces of following controllers, as in 'command_time_interfaces'.
+    time_cmd_interfaces_.clear();
+    for (const auto & name : time_command_interface_names_)
+    {
+      const auto slash = name.rfind('/');
+      auto time_cmd_if = std::make_shared<hardware_interface::CommandInterface>(
+        name.substr(0, slash), name.substr(slash + 1));
+      std::ignore = time_cmd_if->set_value(std::numeric_limits<double>::quiet_NaN());
+      time_cmd_interfaces_.emplace_back(time_cmd_if);
+      loaned_command_ifs.emplace_back(time_cmd_interfaces_.back(), nullptr);
+    }
 
     traj_controller_->assign_interfaces(std::move(loaned_command_ifs), std::move(loaned_state_ifs));
   }
@@ -899,6 +912,9 @@ public:
   std::vector<hardware_interface::CommandInterface::SharedPtr> acc_cmd_interfaces_;
   std::vector<hardware_interface::CommandInterface::SharedPtr> eff_cmd_interfaces_;
   std::vector<hardware_interface::CommandInterface::SharedPtr> gpio_command_interfaces_;
+  /// Full names of the time command interfaces that AssignInterfaces() creates.
+  std::vector<std::string> time_command_interface_names_;
+  std::vector<hardware_interface::CommandInterface::SharedPtr> time_cmd_interfaces_;
   std::vector<hardware_interface::StateInterface::SharedPtr> pos_state_interfaces_;
   std::vector<hardware_interface::StateInterface::SharedPtr> vel_state_interfaces_;
   std::vector<hardware_interface::StateInterface::SharedPtr> acc_state_interfaces_;

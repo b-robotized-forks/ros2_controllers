@@ -15,6 +15,7 @@
 #ifndef JOINT_TRAJECTORY_CONTROLLER__JOINT_TRAJECTORY_CONTROLLER_HPP_
 #define JOINT_TRAJECTORY_CONTROLLER__JOINT_TRAJECTORY_CONTROLLER_HPP_
 
+#include <array>
 #include <atomic>
 #include <functional>  // for std::reference_wrapper
 #include <memory>
@@ -92,10 +93,11 @@ public:
 protected:
   /**
    * @brief Export the reference interfaces '<controller name>/<joint>/<type>' of all joints for
-   * the types in reference_interface_types_.
+   * the types in reference_interface_types_, and '<controller name>/reference_time'.
    *
    * In chained mode, a preceding controller (for example a JTC for several robots) writes the
-   * desired state of each control cycle to these interfaces.
+   * desired state of each control cycle to these interfaces. If it also writes the reference
+   * time, this controller interpolates between the last two states on its own clock.
    */
   std::vector<hardware_interface::CommandInterface::SharedPtr> on_export_reference_interfaces_list()
     override;
@@ -114,8 +116,48 @@ protected:
    */
   void update_commands_in_chained_mode(const rclcpp::Time & time, const rclcpp::Duration & period);
 
+  /**
+   * @brief Read the reference interfaces of all joints into @p point.
+   *
+   * A type that is not exported stays unchanged. A reference that the preceding controller holds
+   * locked also stays unchanged.
+   * @return false if a reference was locked.
+   */
+  bool read_reference_point(trajectory_msgs::msg::JointTrajectoryPoint & point) const;
+
+  /// Value of the reference interface 'reference_time'. NaN if not set or locked.
+  double read_reference_time() const;
+
+  /**
+   * @brief Store a new reference sample with time and interpolate the desired state at @p time.
+   *
+   * Between the last two samples, the interpolation uses the spline of
+   * Trajectory::interpolate_between_points(). After the newest sample, it extrapolates with the
+   * velocity and acceleration for at most one period of the preceding controller, then holds.
+   * @return false if there is no sample with time yet.
+   */
+  bool sample_chained_references(const rclcpp::Time & time);
+
+  /// Set the time command interfaces of the following controllers.
+  void write_time_command_interfaces(double value);
+
   /// Desired state in chained mode, from the reference interfaces.
   trajectory_msgs::msg::JointTrajectoryPoint chained_desired_;
+
+  /// Last two reference samples with time, for the interpolation in chained mode.
+  std::array<trajectory_msgs::msg::JointTrajectoryPoint, 2> chained_samples_;
+  /// Sample that sample_chained_references() reads before it checks it.
+  trajectory_msgs::msg::JointTrajectoryPoint chained_read_sample_;
+  /// Reference time of chained_samples_ in seconds.
+  std::array<double, 2> chained_sample_times_{};
+  /// Index of the newest sample in chained_samples_.
+  size_t chained_newest_sample_ = 0;
+  /// Number of valid samples in chained_samples_.
+  size_t chained_sample_count_ = 0;
+  /// Only for Trajectory::interpolate_between_points(), holds no trajectory.
+  Trajectory chained_interpolator_;
+  /// Index of the reference 'reference_time' in ordered_exported_reference_interfaces_.
+  size_t reference_time_index_ = 0;
 
   /**
    * Types of the reference interfaces, in the order of export. Set in on_configure(): position,
@@ -176,6 +218,9 @@ protected:
     scaling_state_interface_;
   std::optional<std::reference_wrapper<hardware_interface::LoanedCommandInterface>>
     scaling_command_interface_;
+  /// Time command interfaces of the following controllers, from 'command_time_interfaces'.
+  std::vector<std::reference_wrapper<hardware_interface::LoanedCommandInterface>>
+    time_command_interfaces_;
 
   bool has_position_state_interface_ = false;
   bool has_velocity_state_interface_ = false;

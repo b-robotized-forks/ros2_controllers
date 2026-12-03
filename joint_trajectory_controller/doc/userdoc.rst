@@ -134,6 +134,7 @@ The controller is chainable. It exports the reference interfaces
 ``<controller_name>/<joint>/position``, ``<controller_name>/<joint>/velocity`` and
 ``<controller_name>/<joint>/acceleration`` for all ``joints``, and
 ``<controller_name>/<joint>/effort`` only if it has an ``effort`` command interface.
+It also exports ``<controller_name>/reference_time``.
 The controller uses from the references what its command interfaces need, like from a trajectory
 point.
 
@@ -146,7 +147,8 @@ references. The controllers of the robots can run at the rate of their hardware 
 In chained mode, the controller:
 
 * uses the references as the desired state of the cycle and writes the commands from them,
-  with the PID adapter if it is configured. It does not interpolate.
+  with the PID adapter if it is configured. It does not interpolate, unless the preceding
+  controller writes the reference time (see below).
 * keeps the last command if a position reference is not set (NaN). Velocity, acceleration and
   effort references that are not set are zero.
 * uses the effort reference like the effort of a trajectory point: as feed-forward of the PID
@@ -159,6 +161,34 @@ In chained mode, the controller:
 
 When the preceding controller is deactivated, the controller manager restarts the controller
 without chained mode. Then it accepts trajectories from the action and the topic again.
+
+Interpolation with the reference time
+"""""""""""""""""""""""""""""""""""""
+
+If the controllers run on different clocks, for example asynchronous at different rates, the
+cycles of the preceding controller and the controller drift. Without interpolation, the
+controller uses some samples twice and skips others.
+
+To prevent this, set ``command_time_interfaces`` of the preceding joint trajectory controller to
+``<controller_name>/reference_time`` of each following controller. Then the preceding controller:
+
+1. sets the reference time to NaN,
+2. writes the references of the next cycle,
+3. writes the reference time: the time in seconds at which the references are reached
+   (time of the cycle plus its period).
+
+All controllers of a controller manager use its clock. The following controller keeps the last
+two samples with time and samples them at the time of its own cycle:
+
+* Between the two samples, it interpolates with the spline of the trajectory: linear with
+  positions only, cubic with velocities, quintic with velocities and accelerations.
+  It uses a velocity or acceleration only if the sample has it for all joints.
+* After the newest sample, it extrapolates with the velocity and acceleration for at most one
+  period of the preceding controller. After that, it holds the position with zero velocity.
+* It ignores a sample while the reference time is NaN, while a reference is locked, or if the
+  reference time changed during the read.
+* If the reference time goes back, it drops the old samples.
+* Until the first sample with time, it uses the references directly, as described above.
 
 .. note::
   The controller derives from ``ChainableControllerInterface``. Its ``update()`` is ``final``.

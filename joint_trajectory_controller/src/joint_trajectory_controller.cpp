@@ -205,7 +205,9 @@ JointTrajectoryController::command_interface_configuration() const
 {
   controller_interface::InterfaceConfiguration conf;
   conf.type = controller_interface::interface_configuration_type::INDIVIDUAL;
-  conf.names.reserve(num_cmd_joints_ * params_.command_interfaces.size());
+  conf.names.reserve(
+    num_cmd_joints_ * params_.command_interfaces.size() + params_.command_time_interfaces.size() +
+    1);
   for (const auto & joint_name : command_joint_names_)
   {
     for (const auto & interface_type : params_.command_interfaces)
@@ -213,6 +215,9 @@ JointTrajectoryController::command_interface_configuration() const
       conf.names.push_back(joint_name + "/" + interface_type);
     }
   }
+  conf.names.insert(
+    conf.names.end(), params_.command_time_interfaces.begin(),
+    params_.command_time_interfaces.end());
   if (!params_.speed_scaling.command_interface.empty())
   {
     conf.names.push_back(params_.speed_scaling.command_interface);
@@ -443,6 +448,9 @@ controller_interface::return_type JointTrajectoryController::update_and_write_co
           }
         }
 
+        // The following controllers ignore the commands while the time is NaN.
+        write_time_command_interfaces(std::numeric_limits<double>::quiet_NaN());
+
         // set values for next hardware write()
         if (has_position_command_interface_)
         {
@@ -464,6 +472,8 @@ controller_interface::return_type JointTrajectoryController::update_and_write_co
             joint_command_interface_[3],
             use_closed_loop_pid_adapter_ ? tmp_command_ : state_desired_.effort);
         }
+        // command_next_ is the state of the next cycle.
+        write_time_command_interfaces((time + update_period_).seconds());
 
         // store the previous command and time used in open-loop control mode
         last_commanded_state_ = command_next_;
@@ -636,7 +646,7 @@ std::vector<hardware_interface::CommandInterface::SharedPtr>
 JointTrajectoryController::on_export_reference_interfaces_list()
 {
   std::vector<hardware_interface::CommandInterface::SharedPtr> reference_interfaces;
-  reference_interfaces.reserve(reference_interface_types_.size() * params_.joints.size());
+  reference_interfaces.reserve(reference_interface_types_.size() * params_.joints.size() + 1);
   for (const auto & interface_type : reference_interface_types_)
   {
     for (const auto & joint_name : params_.joints)
@@ -647,6 +657,11 @@ JointTrajectoryController::on_export_reference_interfaces_list()
       reference_interfaces.push_back(reference_interface);
     }
   }
+  reference_time_index_ = reference_interfaces.size();
+  auto reference_time = std::make_shared<hardware_interface::CommandInterface>(
+    get_node()->get_name(), "reference_time");
+  std::ignore = reference_time->set_value(std::numeric_limits<double>::quiet_NaN());
+  reference_interfaces.push_back(reference_time);
   return reference_interfaces;
 }
 
@@ -682,26 +697,13 @@ void JointTrajectoryController::update_commands_in_chained_mode(
   read_state_from_state_interfaces(state_current_);
 
   // Desired state from the reference interfaces (see on_export_reference_interfaces_list()).
-  // A type that is not exported stays NaN. If the writer holds the lock of a reference, keep the
-  // value of the last cycle.
-  auto read_reference = [&](size_t type_index, size_t joint_index, double & value)
+  // Without a reference time, use the references of this cycle directly.
+  if (!sample_chained_references(time))
   {
-    if (reference_type_offsets_[type_index] < 0)
-    {
-      return;
-    }
-    const auto reference_op =
-      ordered_exported_reference_interfaces_
-        [static_cast<size_t>(reference_type_offsets_[type_index]) + joint_index]
-          ->get_optional<double>();
-    if (reference_op.has_value())
-    {
-      value = reference_op.value();
-    }
-  };
+    std::ignore = read_reference_point(chained_desired_);
+  }
   for (size_t index = 0; index < dof_; ++index)
   {
-    read_reference(0, index, chained_desired_.positions[index]);
     if (std::isnan(chained_desired_.positions[index]))
     {
       // No reference yet: keep the last command.
@@ -709,17 +711,14 @@ void JointTrajectoryController::update_commands_in_chained_mode(
                                             ? state_current_.positions[index]
                                             : last_commanded_state_.positions[index];
     }
-    read_reference(1, index, chained_desired_.velocities[index]);
     if (std::isnan(chained_desired_.velocities[index]))
     {
       chained_desired_.velocities[index] = 0.0;
     }
-    read_reference(2, index, chained_desired_.accelerations[index]);
     if (std::isnan(chained_desired_.accelerations[index]))
     {
       chained_desired_.accelerations[index] = 0.0;
     }
-    read_reference(3, index, chained_desired_.effort[index]);
     if (std::isnan(chained_desired_.effort[index]))
     {
       chained_desired_.effort[index] = 0.0;
@@ -744,6 +743,7 @@ void JointTrajectoryController::update_commands_in_chained_mode(
     }
   }
 
+  write_time_command_interfaces(std::numeric_limits<double>::quiet_NaN());
   if (has_position_command_interface_)
   {
     assign_interface_from_point(joint_command_interface_[0], chained_desired_.positions);
@@ -764,6 +764,8 @@ void JointTrajectoryController::update_commands_in_chained_mode(
       joint_command_interface_[3],
       use_closed_loop_pid_adapter_ ? tmp_command_ : chained_desired_.effort);
   }
+  // chained_desired_ is the state at this time.
+  write_time_command_interfaces(time.seconds());
 
   // Copy only the fields that last_commanded_state_ has: no memory allocation.
   auto copy_field = [](const std::vector<double> & from, std::vector<double> & to)
@@ -774,6 +776,154 @@ void JointTrajectoryController::update_commands_in_chained_mode(
   last_commanded_time_ = time;
 
   publish_state(time, chained_desired_, state_current_, state_error_);
+}
+
+bool JointTrajectoryController::read_reference_point(JointTrajectoryPoint & point) const
+{
+  bool all_read = true;
+  auto read_type = [&](size_t type_index, std::vector<double> & values)
+  {
+    if (reference_type_offsets_[type_index] < 0)
+    {
+      return;
+    }
+    const auto offset = static_cast<size_t>(reference_type_offsets_[type_index]);
+    for (size_t index = 0; index < dof_; ++index)
+    {
+      const auto reference_op =
+        ordered_exported_reference_interfaces_[offset + index]->get_optional<double>();
+      if (reference_op.has_value())
+      {
+        values[index] = reference_op.value();
+      }
+      else
+      {
+        all_read = false;
+      }
+    }
+  };
+  read_type(0, point.positions);
+  read_type(1, point.velocities);
+  read_type(2, point.accelerations);
+  read_type(3, point.effort);
+  return all_read;
+}
+
+double JointTrajectoryController::read_reference_time() const
+{
+  const auto reference_time_op =
+    ordered_exported_reference_interfaces_[reference_time_index_]->get_optional<double>();
+  return reference_time_op.value_or(std::numeric_limits<double>::quiet_NaN());
+}
+
+bool JointTrajectoryController::sample_chained_references(const rclcpp::Time & time)
+{
+  constexpr double NaN = std::numeric_limits<double>::quiet_NaN();
+  // The preceding controller sets the time to NaN, writes the joint references and then the new
+  // time. If the time is the same before and after the read, the sample is complete.
+  const double reference_time = read_reference_time();
+  if (
+    !std::isnan(reference_time) &&
+    (chained_sample_count_ == 0 || reference_time != chained_sample_times_[chained_newest_sample_]))
+  {
+    // Read into a separate point: the stored samples stay valid if the read fails.
+    auto & sample = chained_read_sample_;
+    // The capacity is reserved in on_configure(): no memory allocation.
+    sample.positions.assign(dof_, NaN);
+    sample.velocities.assign(dof_, NaN);
+    sample.accelerations.assign(dof_, NaN);
+    sample.effort.assign(dof_, NaN);
+    if (read_reference_point(sample) && read_reference_time() == reference_time)
+    {
+      // Empty fields select the order of the spline: use only the fields set for all joints.
+      auto clear_if_incomplete = [](std::vector<double> & values)
+      {
+        if (std::any_of(values.begin(), values.end(), [](double v) { return std::isnan(v); }))
+        {
+          values.clear();
+        }
+      };
+      clear_if_incomplete(sample.velocities);
+      clear_if_incomplete(sample.accelerations);
+      clear_if_incomplete(sample.effort);
+      if (
+        chained_sample_count_ > 0 && reference_time < chained_sample_times_[chained_newest_sample_])
+      {
+        // The time went back, e.g. after a restart of the preceding controller.
+        chained_sample_count_ = 0;
+      }
+      const size_t next = 1 - chained_newest_sample_;
+      // Swap the vectors: no memory allocation.
+      std::swap(chained_samples_[next], sample);
+      chained_sample_times_[next] = reference_time;
+      chained_newest_sample_ = next;
+      chained_sample_count_ = std::min<size_t>(chained_sample_count_ + 1, 2);
+    }
+  }
+  if (chained_sample_count_ == 0)
+  {
+    return false;
+  }
+
+  const auto & newest = chained_samples_[chained_newest_sample_];
+  const double newest_time = chained_sample_times_[chained_newest_sample_];
+  std::fill(chained_desired_.velocities.begin(), chained_desired_.velocities.end(), NaN);
+  std::fill(chained_desired_.accelerations.begin(), chained_desired_.accelerations.end(), NaN);
+  std::fill(chained_desired_.effort.begin(), chained_desired_.effort.end(), NaN);
+
+  if (chained_sample_count_ > 1 && time.seconds() <= newest_time)
+  {
+    const auto & previous = chained_samples_[1 - chained_newest_sample_];
+    auto to_time = [&time](double seconds)
+    {
+      return rclcpp::Time(static_cast<int64_t>(std::llround(seconds * 1e9)), time.get_clock_type());
+    };
+    chained_interpolator_.interpolate_between_points(
+      to_time(chained_sample_times_[1 - chained_newest_sample_]), previous, to_time(newest_time),
+      newest, time, chained_desired_);
+    return true;
+  }
+
+  // After the newest sample: extrapolate for at most one period of the preceding controller.
+  double dt = std::max(0.0, time.seconds() - newest_time);
+  const double max_dt = chained_sample_count_ > 1
+                          ? newest_time - chained_sample_times_[1 - chained_newest_sample_]
+                          : 0.0;
+  const bool hold = dt > max_dt;
+  dt = std::min(dt, max_dt);
+  const bool has_velocity = !newest.velocities.empty();
+  const bool has_acceleration = !newest.accelerations.empty();
+  for (size_t index = 0; index < dof_; ++index)
+  {
+    const double velocity = has_velocity ? newest.velocities[index] : 0.0;
+    const double acceleration = has_acceleration ? newest.accelerations[index] : 0.0;
+    chained_desired_.positions[index] =
+      newest.positions[index] + velocity * dt + 0.5 * acceleration * dt * dt;
+    if (!hold)
+    {
+      if (has_velocity)
+      {
+        chained_desired_.velocities[index] = velocity + acceleration * dt;
+      }
+      if (has_acceleration)
+      {
+        chained_desired_.accelerations[index] = acceleration;
+      }
+    }
+    if (!newest.effort.empty())
+    {
+      chained_desired_.effort[index] = newest.effort[index];
+    }
+  }
+  return true;
+}
+
+void JointTrajectoryController::write_time_command_interfaces(double value)
+{
+  for (auto & time_interface : time_command_interfaces_)
+  {
+    std::ignore = time_interface.get().set_value(value);
+  }
 }
 
 void JointTrajectoryController::read_state_from_state_interfaces(JointTrajectoryPoint & state)
@@ -1277,6 +1427,14 @@ controller_interface::CallbackReturn JointTrajectoryController::on_configure(
   chained_desired_.velocities.assign(dof_, std::numeric_limits<double>::quiet_NaN());
   chained_desired_.accelerations.assign(dof_, std::numeric_limits<double>::quiet_NaN());
   chained_desired_.effort.assign(dof_, std::numeric_limits<double>::quiet_NaN());
+  for (auto * sample : {&chained_samples_[0], &chained_samples_[1], &chained_read_sample_})
+  {
+    sample->positions.reserve(dof_);
+    sample->velocities.reserve(dof_);
+    sample->accelerations.reserve(dof_);
+    sample->effort.reserve(dof_);
+  }
+  time_command_interfaces_.reserve(params_.command_time_interfaces.size());
   resize_joint_trajectory_point(state_error_, dof_);
   resize_joint_trajectory_point(
     last_commanded_state_, dof_, std::numeric_limits<double>::quiet_NaN());
@@ -1389,6 +1547,20 @@ controller_interface::CallbackReturn JointTrajectoryController::on_activate(
     joint_command_interface_[index].clear();
     joint_state_interface_[index].clear();
   }
+  time_command_interfaces_.clear();
+  for (const auto & name : params_.command_time_interfaces)
+  {
+    auto it = std::find_if(
+      command_interfaces_.begin(), command_interfaces_.end(),
+      [&](auto & interface) { return interface.get_name() == name; });
+    if (it == command_interfaces_.end())
+    {
+      RCLCPP_ERROR(logger, "Did not find time interface '%s' in command interfaces.", name.c_str());
+      return CallbackReturn::ERROR;
+    }
+    time_command_interfaces_.push_back(*it);
+  }
+  chained_sample_count_ = 0;
 
   // order all joints in the storage
   for (const auto & interface : params_.command_interfaces)
@@ -1571,6 +1743,7 @@ controller_interface::CallbackReturn JointTrajectoryController::on_deactivate(
     joint_command_interface_[index].clear();
     joint_state_interface_[index].clear();
   }
+  time_command_interfaces_.clear();
 
   subscriber_is_active_ = false;
 

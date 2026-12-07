@@ -207,8 +207,7 @@ controller_interface::return_type GpioCommandController::update(
           if (!cmd_it->second.get().set_value(goal_data.command_value))
           {
             RCLCPP_WARN(
-              get_node()->get_logger(),
-              "Action: Unable to set command interface '%s' to value %f.",
+              get_node()->get_logger(), "Action: Unable to set command interface '%s' to value %f.",
               goal_data.command_interface.c_str(), goal_data.command_value);
           }
         }
@@ -562,16 +561,14 @@ void GpioCommandController::apply_state_value(
 // Action server
 // ==========================
 rclcpp_action::GoalResponse GpioCommandController::handle_goal(
-  const rclcpp_action::GoalUUID & /*uuid*/,
-  std::shared_ptr<const GPIOCommandAction::Goal> goal)
+  const rclcpp_action::GoalUUID & /*uuid*/, std::shared_ptr<const GPIOCommandAction::Goal> goal)
 {
   RCLCPP_INFO(
     get_node()->get_logger(),
     "Received GPIO command action goal: command_interface='%s', command_value=%f, "
     "state_interface='%s', state_value=%f, tolerance=%f, timeout=%f",
-    goal->command_interface.c_str(), goal->command_value,
-    goal->state_interface.c_str(), goal->state_value,
-    goal->tolerance, goal->timeout);
+    goal->command_interface.c_str(), goal->command_value, goal->state_interface.c_str(),
+    goal->state_value, goal->tolerance, goal->timeout);
 
   if (command_interfaces_map_.find(goal->command_interface) == command_interfaces_map_.end())
   {
@@ -594,8 +591,7 @@ rclcpp_action::GoalResponse GpioCommandController::handle_goal(
   if (goal_active_.load())
   {
     RCLCPP_WARN(
-      get_node()->get_logger(),
-      "Preempting currently active goal to accept new goal on '%s'.",
+      get_node()->get_logger(), "Preempting currently active goal to accept new goal on '%s'.",
       goal->command_interface.c_str());
     preempt_requested_.store(true);
   }
@@ -693,8 +689,8 @@ void GpioCommandController::handle_accepted(std::shared_ptr<GoalHandleGPIOComman
       if (std::abs(current_val - goal->state_value) <= tolerance)
       {
         result->success = true;
-        result->message = "State interface '" + goal->state_interface +
-                          "' reached target value " + std::to_string(goal->state_value) +
+        result->message = "State interface '" + goal->state_interface + "' reached target value " +
+                          std::to_string(goal->state_value) +
                           " (current: " + std::to_string(current_val) + ").";
         goal_handle->succeed(result);
         RCLCPP_INFO(get_node()->get_logger(), "%s", result->message.c_str());
@@ -712,9 +708,8 @@ void GpioCommandController::handle_accepted(std::shared_ptr<GoalHandleGPIOComman
         result->success = false;
         result->message = "Goal timed out after " + std::to_string(timeout) +
                           " seconds. State interface '" + goal->state_interface +
-                          "' did not converge (current: " +
-                          std::to_string(current_val) + ", target: " +
-                          std::to_string(goal->state_value) + ").";
+                          "' did not converge (current: " + std::to_string(current_val) +
+                          ", target: " + std::to_string(goal->state_value) + ").";
         goal_handle->abort(result);
         RCLCPP_ERROR(get_node()->get_logger(), "%s", result->message.c_str());
         break;

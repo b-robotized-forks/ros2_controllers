@@ -50,19 +50,19 @@ using GPIOCommandAction = control_msgs::action::GPIOCommand;
 using GoalHandleGPIOCommand = rclcpp_action::ServerGoalHandle<GPIOCommandAction>;
 
 /**
- * @brief Struct representing an active action goal. 
+ * @brief Struct representing an active action goal.
  * with this, the action callback thread and the update loop can share the status of the action
  */
 struct ActiveGoalData
 {
-  std::string command_interface;   // command interface we target
-  double command_value{0.0};       // value we write
-  std::string state_interface;     // state interface we monitor
-  double state_value{0.0};         // value we're looking for for success
-  double tolerance{0.0};           // tolerance
-  double timeout{0.0};             // timeout (default 30s)
-  bool command_sent{false};        // if we already sent the goal
-  double goal_start_time{0.0};     // goal start time
+  std::string command_interface;  // command interface we target
+  double command_value{0.0};      // value we write
+  std::string state_interface;    // state interface we monitor
+  double state_value{0.0};        // value we're looking for for success
+  double tolerance{0.0};          // tolerance
+  double timeout{0.0};            // timeout (default 30s)
+  bool command_sent{false};       // if we already sent the goal
+  double goal_start_time{0.0};    // goal start time
 };
 
 class GpioCommandController : public controller_interface::ControllerInterface
@@ -109,10 +109,8 @@ private:
   std::vector<hardware_interface::ComponentInfo> get_gpios_from_urdf() const;
 
   rclcpp_action::GoalResponse handle_goal(
-    const rclcpp_action::GoalUUID & uuid,
-    std::shared_ptr<const GPIOCommandAction::Goal> goal);
-  rclcpp_action::CancelResponse handle_cancel(
-    std::shared_ptr<GoalHandleGPIOCommand> goal_handle);
+    const rclcpp_action::GoalUUID & uuid, std::shared_ptr<const GPIOCommandAction::Goal> goal);
+  rclcpp_action::CancelResponse handle_cancel(std::shared_ptr<GoalHandleGPIOCommand> goal_handle);
   void handle_accepted(std::shared_ptr<GoalHandleGPIOCommand> goal_handle);
 
 protected:
@@ -145,8 +143,9 @@ protected:
 
   // value of the monitored state interface for this goal
   std::atomic<double> current_goal_monitored_state_value_{std::numeric_limits<double>::quiet_NaN()};
-  // if we have a topic command arriving for the currently active goal command interface, we don't process that topic goal.
-  realtime_tools::RealtimeThreadSafeBox<std::string> locked_command_interface_;  
+  // if we have a topic command arriving for the currently active goal command interface, we don't
+  // process that topic goal.
+  realtime_tools::RealtimeThreadSafeBox<std::string> locked_command_interface_;
 };
 
 }  // namespace gpio_controllers

@@ -138,11 +138,36 @@ public:
     controller_->assign_interfaces(std::move(command_interfaces), std::move(state_interfaces));
   }
 
+  // Configures, cleans up and configures again, like an unload/load in the controller manager.
+  // The second configure must give the same interfaces as the first one.
+  bool configure_cleanup_configure_succeeds()
+  {
+    if (!configure_succeeds(controller_))
+    {
+      return false;
+    }
+    const auto command_names = controller_->command_interface_configuration().names;
+    const auto state_names = controller_->state_interface_configuration().names;
+    if (controller_->get_node()->cleanup().id() != State::PRIMARY_STATE_UNCONFIGURED)
+    {
+      ADD_FAILURE() << "Cleanup of the controller failed.";
+      return false;
+    }
+    if (!configure_succeeds(controller_))
+    {
+      ADD_FAILURE() << "Second configure after cleanup failed.";
+      return false;
+    }
+    EXPECT_EQ(command_names, controller_->command_interface_configuration().names);
+    EXPECT_EQ(state_names, controller_->state_interface_configuration().names);
+    return true;
+  }
+
   void move_to_activate_state(controller_interface::return_type result_of_initialization)
   {
     ASSERT_EQ(result_of_initialization, controller_interface::return_type::OK);
 
-    ASSERT_TRUE(configure_succeeds(controller_));
+    ASSERT_TRUE(configure_cleanup_configure_succeeds());
 
     setup_command_and_state_interfaces();
 
@@ -311,7 +336,7 @@ TEST_F(
     create_ctrl_params(node_options, ros2_control_test_assets::minimal_robot_urdf));
   ASSERT_EQ(result, controller_interface::return_type::OK);
 
-  ASSERT_FALSE(configure_succeeds(controller_));
+  ASSERT_FALSE(configure_cleanup_configure_succeeds());
 }
 
 TEST_F(
@@ -327,7 +352,7 @@ TEST_F(
 
   ASSERT_EQ(result, controller_interface::return_type::OK);
 
-  ASSERT_TRUE(configure_succeeds(controller_));
+  ASSERT_TRUE(configure_cleanup_configure_succeeds());
 }
 
 TEST_F(
@@ -342,7 +367,7 @@ TEST_F(
 
   ASSERT_EQ(result, controller_interface::return_type::OK);
 
-  ASSERT_FALSE(configure_succeeds(controller_));
+  ASSERT_FALSE(configure_cleanup_configure_succeeds());
 }
 
 TEST_F(GpioCommandControllerTestSuite, ConfigureAndActivateParamsSuccess)
@@ -355,6 +380,29 @@ TEST_F(GpioCommandControllerTestSuite, ConfigureAndActivateParamsSuccess)
      {"state_interfaces.gpio2.interfaces", std::vector<std::string>{"ana.1"}}});
 
   move_to_activate_state(controller_->init(create_ctrl_params(node_options)));
+}
+
+// b_controlled_box#214: unload/load in the controller manager. After deactivate, cleanup and
+// configure, each interface is listed once and the controller activates again.
+TEST_F(GpioCommandControllerTestSuite, ReactivateAfterCleanupListsEachInterfaceOnce)
+{
+  const auto node_options = create_node_options_with_overriden_parameters(
+    {{"gpios", gpio_names},
+     {"command_interfaces.gpio1.interfaces", std::vector<std::string>{"dig.1", "dig.2"}},
+     {"command_interfaces.gpio2.interfaces", std::vector<std::string>{"ana.1"}},
+     {"state_interfaces.gpio1.interfaces", std::vector<std::string>{"dig.1", "dig.2"}},
+     {"state_interfaces.gpio2.interfaces", std::vector<std::string>{"ana.1"}}});
+  move_to_activate_state(controller_->init(create_ctrl_params(node_options)));
+
+  ASSERT_EQ(controller_->get_node()->deactivate().id(), State::PRIMARY_STATE_INACTIVE);
+  controller_->release_interfaces();
+  ASSERT_EQ(controller_->get_node()->cleanup().id(), State::PRIMARY_STATE_UNCONFIGURED);
+  ASSERT_TRUE(configure_succeeds(controller_));
+  EXPECT_EQ(controller_->command_interface_configuration().names.size(), 3u);
+  EXPECT_EQ(controller_->state_interface_configuration().names.size(), 3u);
+
+  setup_command_and_state_interfaces();
+  ASSERT_TRUE(activate_succeeds(controller_));
 }
 
 TEST_F(
@@ -370,7 +418,7 @@ TEST_F(
   const auto result = controller_->init(create_ctrl_params(node_options));
   ASSERT_EQ(result, controller_interface::return_type::OK);
 
-  ASSERT_TRUE(configure_succeeds(controller_));
+  ASSERT_TRUE(configure_cleanup_configure_succeeds());
 
   std::vector<LoanedCommandInterface> command_interfaces;
   command_interfaces.emplace_back(gpio_1_1_dig_cmd, nullptr);
@@ -400,7 +448,7 @@ TEST_F(
 
   ASSERT_EQ(result, controller_interface::return_type::OK);
 
-  ASSERT_TRUE(configure_succeeds(controller_));
+  ASSERT_TRUE(configure_cleanup_configure_succeeds());
 
   std::vector<LoanedCommandInterface> command_interfaces;
   command_interfaces.emplace_back(gpio_1_1_dig_cmd, nullptr);
@@ -657,7 +705,7 @@ TEST_F(
     controller_->init(create_ctrl_params(node_options, minimal_robot_urdf_with_gpio));
   ASSERT_EQ(result_of_initialization, controller_interface::return_type::OK);
 
-  ASSERT_TRUE(configure_succeeds(controller_));
+  ASSERT_TRUE(configure_cleanup_configure_succeeds());
 
   controller_->assign_interfaces(std::move(command_interfaces), std::move(state_interfaces));
 
@@ -694,7 +742,7 @@ TEST_F(
   const auto result_of_initialization = controller_->init(create_ctrl_params(node_options));
   ASSERT_EQ(result_of_initialization, controller_interface::return_type::OK);
 
-  ASSERT_TRUE(configure_succeeds(controller_));
+  ASSERT_TRUE(configure_cleanup_configure_succeeds());
 
   controller_->assign_interfaces({}, std::move(state_interfaces));
 

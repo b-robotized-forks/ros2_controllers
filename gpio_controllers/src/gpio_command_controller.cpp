@@ -80,6 +80,11 @@ catch (const std::exception & e)
 CallbackReturn GpioCommandController::on_configure(const rclcpp_lifecycle::State &)
 try
 {
+  // A failed configure returns to "unconfigured" without on_cleanup(): always start from empty
+  // lists.
+  command_interface_types_.clear();
+  state_interface_types_.clear();
+
   if (!update_dynamic_map_parameters())
   {
     return controller_interface::CallbackReturn::ERROR;
@@ -141,6 +146,20 @@ controller_interface::InterfaceConfiguration GpioCommandController::state_interf
   state_interfaces_config.names = state_interface_types_;
 
   return state_interfaces_config;
+}
+
+CallbackReturn GpioCommandController::on_cleanup(const rclcpp_lifecycle::State &)
+{
+  action_server_.reset();
+  gpios_command_subscriber_.reset();
+  realtime_gpio_state_publisher_.reset();
+  gpio_state_publisher_.reset();
+  command_interfaces_map_.clear();
+  state_interfaces_map_.clear();
+  command_interface_types_.clear();
+  state_interface_types_.clear();
+  gpio_state_msg_ = StateType();
+  return CallbackReturn::SUCCESS;
 }
 
 CallbackReturn GpioCommandController::on_activate(const rclcpp_lifecycle::State &)
@@ -340,7 +359,7 @@ void GpioCommandController::store_state_interface_types()
   }
 }
 
-// TODO: rename this gpio-specific functions to reflect thtat they handle both joints and gpios!
+// TODO: rename this gpio-specific functions to reflect that they handle both joints and gpios!
 void GpioCommandController::initialize_gpio_state_msg()
 {
   // combine gpios and joints into one list for state publishing

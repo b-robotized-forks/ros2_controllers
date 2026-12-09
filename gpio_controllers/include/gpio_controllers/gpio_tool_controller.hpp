@@ -104,6 +104,14 @@ public:
     const rclcpp_lifecycle::State & previous_state) override;
 
   /**
+   * @brief Clears all data from on_configure().
+   * @param previous_state The previous state of the lifecycle.
+   * @return CallbackReturn indicating success or failure.
+   */
+  controller_interface::CallbackReturn on_cleanup(
+    const rclcpp_lifecycle::State & previous_state) override;
+
+  /**
    * @brief Activates the controller.
    * @param previous_state The previous state of the lifecycle.
    * @return CallbackReturn indicating success or failure.
@@ -187,6 +195,20 @@ protected:
   uint8_t tool_transition() const;
   // Unconditional write. Only safe in on_init() and test setup.
   void set_tool_state(ToolAction action, uint8_t transition);
+
+  // tool_state_ as read at the start of update(). Only used in the update thread.
+  uint16_t cycle_state_{0};
+  // Sets tool_state_ to new_state only if it still equals cycle_state_.
+  // A request that arrives during update() is therefore not overwritten.
+  bool transition_from_cycle_state(const uint16_t new_state);
+
+  /**
+   * @brief Checks the tools state.
+   *
+   * @param current_time The current ROS timestamp.
+   * @param warning_output If true, warning messages will be printed.
+   */
+  void check_tool_state(const rclcpp::Time & current_time, const bool warning_output = false);
 
   std::atomic<bool> reset_halted_{false};
   std::atomic<bool> transition_time_updated_{false};
@@ -285,6 +307,9 @@ private:
    */
   bool prepare_command_and_state_ios();
 
+  // Clears all data that on_configure() fills.
+  void reset_configured_data();
+
   /**
    * @brief Prepares the publishers and services.
    * @return CallbackReturn indicating success or failure.
@@ -297,14 +322,6 @@ private:
    * @param current_time The current ROS timestamp applied to published messages.
    */
   void publish_topics(const rclcpp::Time & current_time);
-
-  /**
-   * @brief Checks the tools state.
-   *
-   * @param current_time The current ROS timestamp.
-   * @param warning_output If true, warning messages will be printed.
-   */
-  void check_tool_state(const rclcpp::Time & current_time, const bool warning_output = false);
 
   /**
    * @brief Iterates through a map of commands, applies them to the command interfaces,
@@ -393,6 +410,24 @@ private:
    */
   void handle_config_action_accepted(
     std::shared_ptr<rclcpp_action::ServerGoalHandle<ConfigActionType>> goal_handle);
+
+  // Goals accepted by the action servers. Accessed only from the default callback group.
+  std::shared_ptr<rclcpp_action::ServerGoalHandle<EngagingActionType>> active_engaging_goal_;
+  std::shared_ptr<rclcpp_action::ServerGoalHandle<ConfigActionType>> active_config_goal_;
+  rclcpp::TimerBase::SharedPtr goal_monitor_timer_;
+
+  // Publishes feedback of the active goals and finishes them when the action ends.
+  void monitor_active_goals();
+
+  template <typename ActionT>
+  void update_goal(
+    std::shared_ptr<rclcpp_action::ServerGoalHandle<ActionT>> & goal_handle,
+    const std::string & resulting_state_name);
+
+  template <typename ActionT>
+  void abort_goal_if_active(
+    std::shared_ptr<rclcpp_action::ServerGoalHandle<ActionT>> & goal_handle,
+    const std::string & message);
 };
 
 }  // namespace gpio_tool_controller

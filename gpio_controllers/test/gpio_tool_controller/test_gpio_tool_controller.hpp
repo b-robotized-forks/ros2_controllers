@@ -414,8 +414,8 @@ public:
   static std::shared_ptr<InterfaceT> make_interface(const std::string & full_name)
   {
     const auto slash = full_name.rfind('/');
-    auto iface = std::make_shared<InterfaceT>(
-      full_name.substr(0, slash), full_name.substr(slash + 1));
+    auto iface =
+      std::make_shared<InterfaceT>(full_name.substr(0, slash), full_name.substr(slash + 1));
     std::ignore = iface->set_value(0.0);
     return iface;
   }
@@ -443,7 +443,8 @@ public:
 
     for (size_t i = 0; i < cmd_cfg.names.size(); ++i)
     {
-      cmd_iface_ptrs_.push_back(make_interface<hardware_interface::CommandInterface>(cmd_cfg.names[i]));
+      cmd_iface_ptrs_.push_back(
+        make_interface<hardware_interface::CommandInterface>(cmd_cfg.names[i]));
       cmd_loaned.emplace_back(cmd_iface_ptrs_.back(), nullptr);
     }
     for (size_t i = 0; i < state_cfg.names.size(); ++i)
